@@ -108,16 +108,15 @@ struct BitSet {
 
 struct BitSet ArenaPushBitSet(struct Arena* arena, u64 n);
 struct BitSet BitSetCopy(struct Arena* arena, struct BitSet other);
-u64 BitSetGetIndices(struct Arena* arena, struct BitSet b, u64** out_indices);
 void BitSetFill(struct BitSet b);
 void BitSetPrint(struct BitSet b);
+u64 BitSetGetIndices(struct Arena* arena, struct BitSet b, u64** out_indices);
 
 #define BitSetAnd(a, b, d) (g_bitset_simd.and_((d).blocks, (a).blocks, (b).blocks, (d).n_bits))
 #define BitSetOr(a, b, d)  (g_bitset_simd.or_((d).blocks, (a).blocks, (b).blocks, (d).n_bits))
 #define BitSetXor(a, b, d) (g_bitset_simd.xor_((d).blocks, (a).blocks, (b).blocks, (d).n_bits))
 #define BitSetAndNot(a, b, d) (g_bitset_simd.andnot_((d).blocks, (a).blocks, (b).blocks, (d).n_bits))
 #define BitSetCount(x) (g_bitset_simd.popcount((x).blocks, (x).n_bits))
-#define BitSetFirst(x) (g_bitset_simd.first((x).blocks, (x).n_bits))
 
 // BitMatrix TODO
 
@@ -321,13 +320,13 @@ static void __StrBuilderEnsureLargeEnough(struct Arena* arena, StrBuilder* build
         builder->capacity = STR_BUILDER_DEFAULT_CAPACITY;
     }
     if (!builder->buffer) {
-        builder->buffer = ArenaPushArray(arena, u8, builder->capacity);
+        builder->buffer = ArenaPushArray(arena, char, builder->capacity);
     }
     u64 end = builder->used + required + 1; // leave space for null terminator if we want to export c_str
     if (end > builder->capacity) { 
         u64 new_cap = Max(builder->capacity * 2, end);
         char* old = builder->buffer;
-        builder->buffer = ArenaPushArray(arena, u8, new_cap); 
+        builder->buffer = ArenaPushArray(arena, char, new_cap); 
         memcpy(builder->buffer, old, builder->used);
         builder->capacity = new_cap;
     }
@@ -419,12 +418,12 @@ void StrBuildReset(StrBuilder* builder) { builder->used = 0; }
 #define BitSetBlockCount(bits) ((bits + 511ull) / 512ull)
 
 struct {
-    void (*and_)    (u64* d, u64* a, u64* b, u64 nblocks);
-    void (*or_)     (u64* d, u64* a, u64* b, u64 nblocks);
-    void (*xor_)    (u64* d, u64* a, u64* b, u64 nblocks);
-    void (*andnot_) (u64* d, u64* a, u64* b, u64 nblocks); // clear
-    u64  (*popcount)(u64* x, u64 nblocks);
-    u64  (*first)   (u64* x, u64 nblocks);
+    void (*and_)    (u64* d, u64* a, u64* b, u64 nbits);
+    void (*or_)     (u64* d, u64* a, u64* b, u64 nbits);
+    void (*xor_)    (u64* d, u64* a, u64* b, u64 nbits);
+    void (*andnot_) (u64* d, u64* a, u64* b, u64 nbits); // clear
+    u64  (*popcount)(u64* x, u64 nbits);
+    u64  (*first)   (u64* x, u64 nbits);
 } g_bitset_simd;
 
 
@@ -445,14 +444,8 @@ struct {
         for (u64 i = 0; i < nblocks; ++i) { acc += __builtin_elementwise_popcount(((u512*)x)[i]); } \
         return __builtin_reduce_add(acc); \
     } \
-    target static u64 bitset_first_##sfx(u64* x, u64 nbits) { \
-        u512 acc = {0}; \
-        u64 nblocks = BitSetBlockCount(nbits); \
-        for (u64 i = 0; i < nblocks; ++i) { acc += __builtin_elementwise_clzg(((u512*)x)[i]); } \
-        return __builtin_reduce_add(acc); \
-    }
 
-BitSetDefine(avx512, __attribute__((target("avx512f,avx512vpopcntdq"))))
+BitSetDefine(avx512, __attribute__((target("avx512f,avx512bw,avx512vl,avx512cd,avx512vpopcntdq"))))
 BitSetDefine(avx2,   __attribute__((target("avx2,popcnt"))))
 BitSetDefine(base,   )
 
@@ -463,7 +456,6 @@ BitSetDefine(base,   )
         g_bitset_simd.xor_  = bitset_xor_##sfx; \
         g_bitset_simd.andnot_  = bitset_andnot_##sfx; \
         g_bitset_simd.popcount  = bitset_popcount_##sfx; \
-        g_bitset_simd.first = bitset_first_##sfx; \
     } while(0)
 
 
@@ -520,18 +512,28 @@ u64 BitSetGetIndices(struct Arena* arena, struct BitSet b, u64** out_indices) {
 
     u64* indices = ArenaPush(arena, u64);
     u64 n_indices = 0;
-    for (;;) {
-        u64 index = BitSetFirst(b);
-        if (index >= b.n_bits) break;
-        BitUnset(b, index);
-        u64* _ = ArenaPush(arena, u64);
-        n_indices++;
+    for (u64 i = 0; i < (b.n_bits + 63) / 64; ++i) {
+        u64* block = b.blocks + i;
+        while (*block) {
+            u64 index = __builtin_ctzll(*block);
+            *block &= ~(1ull << index);
+            *ArenaPush(arena, u64) = index;
+            n_indices++;
+        }
     }
 
     ArenaResetTo(ArenaScratch(), mark_scratch);
     *out_indices = indices;
     return n_indices;
 }
+
+u64 BitSetFirst(struct BitSet b) {
+    u64* x = b.blocks;
+    u64 nwords = (b.n_bits + 63) / 64;
+    for (u64 i = 0; i < nwords; ++i) if (x[i]) return i * 64 + __builtin_ctzll(x[i]);
+    return b.n_bits;
+}
+
 
 #endif // CLIB_BASE_IMPLEMENTATION
 #endif // CLIB_BASE

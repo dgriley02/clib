@@ -17,10 +17,10 @@ struct Arena* ArenaInit(u64 appMemory);
 struct Arena* ArenaScratch();
 struct Arena* ArenaScratchInit(u64 size);
 
-#define ArenaPush(arena, type) (_ArenaPush((arena), sizeof(type), alignof(type), false))
-#define ArenaPushZeroed(arena, type) (_ArenaPush((arena), sizeof(type), alignof(type), true))
-#define ArenaPushArray(arena, type, n) (_ArenaPush((arena), sizeof(type) * (n), alignof(type), false))
-#define ArenaPushArrayZeroed(arena, type, n) (_ArenaPush((arena), sizeof(type) * (n), alignof(type), true))
+#define ArenaPush(arena, type) ((type*)(_ArenaPush((arena), sizeof(type), alignof(type), false)))
+#define ArenaPushZeroed(arena, type) ((type*)(_ArenaPush((arena), sizeof(type), alignof(type), true)))
+#define ArenaPushArray(arena, type, n) ((type*)(_ArenaPush((arena), sizeof(type) * (n), alignof(type), false)))
+#define ArenaPushArrayZeroed(arena, type, n) ((type*)(_ArenaPush((arena), sizeof(type) * (n), alignof(type), true)))
 
 struct File;
 enum FileOpenMode { 
