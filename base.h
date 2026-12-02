@@ -19,6 +19,8 @@ typedef int64_t b64;
 typedef float f32;
 typedef double f64;
 
+typedef u64 u512 __attribute__((vector_size(64), aligned(64), may_alias));
+
 #define true  1
 #define false 0
 
@@ -92,17 +94,39 @@ void StrBuildReset(StrBuilder* builder);
 
 // -------------- Data Structures ------------
 
+// BitSet (SIMD)
+
 struct BitSet {
-    u64 n_blocks;
+    u64 n_bits;
     u64* blocks;
 };
 
-struct BitSet ArenaPushBitSet(struct Arena* arena, u64 n);
+#define BitSet(b, i) ((b).blocks[(i) / 64] |= (1ull << ((i) & 63ull)))
+#define BitUnset(b, i) ((b).blocks[(i) / 64] &= ~(1ull << ((i) & 63ull)))
+#define BitToggle(b, i) ((b).blocks[(i) / 64] ^= (1ull << ((i) & 63ull)))
+#define BitIsSet(b, i) (((b).blocks[(i) / 64] & (1ull << ((i) & 63ull))) != 0)
 
-#define BitSet(b, i) ((b).blocks[(i) >> 9] |= (1ul << (i)))
-#define BitUnset(b, i) ((b).blocks[(i) >> 9] &= ~(1ul << (i)))
-#define BitToggle(b, i) ((b).blocks[(i) >> 9] ^= (1ul << (i)))
-#define BitIsSet(b, i) (((b).blocks[(i) >> 9] & (1ul << (i))) != 0)
+struct BitSet ArenaPushBitSet(struct Arena* arena, u64 n);
+struct BitSet BitSetCopy(struct Arena* arena, struct BitSet other);
+u64 BitSetGetIndices(struct Arena* arena, struct BitSet b, u64** out_indices);
+void BitSetFill(struct BitSet b);
+void BitSetPrint(struct BitSet b);
+
+#define BitSetAnd(a, b, d) (g_bitset_simd.and_((d).blocks, (a).blocks, (b).blocks, (d).n_bits))
+#define BitSetOr(a, b, d)  (g_bitset_simd.or_((d).blocks, (a).blocks, (b).blocks, (d).n_bits))
+#define BitSetXor(a, b, d) (g_bitset_simd.xor_((d).blocks, (a).blocks, (b).blocks, (d).n_bits))
+#define BitSetAndNot(a, b, d) (g_bitset_simd.andnot_((d).blocks, (a).blocks, (b).blocks, (d).n_bits))
+#define BitSetCount(x) (g_bitset_simd.popcount((x).blocks, (x).n_bits))
+#define BitSetFirst(x) (g_bitset_simd.first((x).blocks, (x).n_bits))
+
+// BitMatrix TODO
+
+struct BitMatrix {
+    u64 n;
+    struct BitSet* rows; // one bitset per row for popcount optimizations
+};
+
+// List
 
 #define List(T) CAT(List_, T)
 #define ListDef(T) \
@@ -154,9 +178,6 @@ overload b32 Eq(String a, String b) {
     for (u64 i = 0; i < a.size; ++i) if (a.ptr[i] != b.ptr[i]) return false;
     return true;
 }
-
-b32 EqScalar(u64 a, u64 b) { return a == b; }
-b32 HashScalar(u64 x) { return x * 31; }
 
 struct MapEntry { u64 hash, index; };
 #define Map(K, V) CAT(CAT(Map_, K), CAT(_, V))
@@ -229,7 +250,7 @@ struct MapEntry { u64 hash, index; };
         for (u64 j__ = 0; j__ < (map).capacity; ++j__) { \
         struct MapEntry* e__ = (map).table + i__; \
         if (e__->hash == HM_EMPTY) { \
-        if ((map).count >= (map).capacity * 3 / 4) { LogError("Hashmap full!"); break; } \
+        if ((map).count >= (map).capacity * 3 / 4) { LogError("Hashmap full!"); __builtin_trap();  break; } \
         e__->hash = hash__; \
         e__->index = (map).count; \
         (map).kvps[(map).count].key = (k_); \
@@ -246,53 +267,14 @@ struct MapEntry { u64 hash, index; };
         } \
     r__ == ~0ll ? 0 : &(map).kvps[r__].value; })
 
-#define HashmapRemove(map, Tkey, Tvalue, key, hash_func, eq_func) \
-    do { \
-        u64 hash__ = hash_func(key); \
-        u32 i__ = hash__ % (map).capacity; \
-        while ((map).key_hashes[i__] == hash__) { \
-            if (eq_func(((Tkey*)(map).keys)[i__], (key))) {  \
-                u32 j__; \
-                for (j__ = i__ + 1; (map).key_hashes[j__] == hash__; j__ = (j__ + 1) % (map).capacity) {} \
-                j__ -= 1; \
-                (map).key_hashes[j__] = HM_EMPTY; \
-                if (j__ != i__) { \
-                    ((Tkey*)(map).keys)[i__] = ((Tvalue*)(map).keys)[j__]; \
-                    ((Tvalue*)(map).values)[i__] = ((Tvalue*)(map).values)[j__]; \
-                } \
-            } \
-            i__ = (i__ + 1) % (map).capacity; \
-        } \
-    } while(0)
-
-#define HashmapAdd(map, Tkey, Tvalue, key, value, hash_func, eq_func) \
-    do { \
-        u64 hash__ = hash_func(key); \
-        u32 i__ = hash__ % (map).capacity; \
-        while ((map).key_hashes[i__] == hash__) { \
-            if (eq_func(((Tkey*)(map).keys)[i__], (key))) {  \
-                (map).key_hashes[i__] = HM_EMPTY; \
-                break; \
-            } \
-            i__ = (i__ + 1) % (map).capacity; \
-        } \
-        if ((map).key_hashes[i__] == HM_EMPTY) { \
-            (map).key_hashes[i__] = hash__; \
-            ((Tkey*)(map).keys)[i__] = key; \
-            ((Tvalue*)(map).values)[i__] = value; \
-        } else LogError("Hashmap full"); \
-    } while(0)
-
-#define Hashmap 
-
 // impl
 
 #ifdef CLIB_BASE_IMPL
 #undef CLIB_BASE_IMPL
-#include <platform.h>
 #include <string.h>
 #include <stdarg.h>
 #include <stdio.h>
+#include <platform.h>
 
 #define LogErrorsToStderr \
 void LogError(const char* fmt, ...) { \
@@ -303,7 +285,6 @@ void LogError(const char* fmt, ...) { \
     fputc('\n', stderr); \
     fflush(stderr); \
 }
- 
 
 // ----------- Strings ------------
 
@@ -433,15 +414,124 @@ void StrBuildReset(StrBuilder* builder) { builder->used = 0; }
 
 // Data structures
 
-struct BitSet ArenaPushBitSet(struct Arena* arena, u64 n) {
-    n = (n >> 9) + (n & 63lu) != 0;
+// BitSet (SIMD)
+
+#define BitSetBlockCount(bits) ((bits + 511ull) / 512ull)
+
+struct {
+    void (*and_)    (u64* d, u64* a, u64* b, u64 nblocks);
+    void (*or_)     (u64* d, u64* a, u64* b, u64 nblocks);
+    void (*xor_)    (u64* d, u64* a, u64* b, u64 nblocks);
+    void (*andnot_) (u64* d, u64* a, u64* b, u64 nblocks); // clear
+    u64  (*popcount)(u64* x, u64 nblocks);
+    u64  (*first)   (u64* x, u64 nblocks);
+} g_bitset_simd;
+
+
+#define BitSetBinOp(sfx, target, name, expr) \
+    target static void bitset_##name##_##sfx(u64* d, u64* a_, u64* b_, u64 nbits) { \
+        u64 nblocks = BitSetBlockCount(nbits); \
+        for (u64 i = 0; i < nblocks; ++i) { u512 a = ((u512*)a_)[i], b = ((u512*)b_)[i]; ((u512*)d)[i] = (expr); } \
+    }
+
+#define BitSetDefine(sfx, target) \
+    BitSetBinOp(sfx, target, and, a & b) \
+    BitSetBinOp(sfx, target, or , a | b) \
+    BitSetBinOp(sfx, target, xor, a ^ b) \
+    BitSetBinOp(sfx, target, andnot, a & ~b) \
+    target static u64 bitset_popcount_##sfx(u64* x, u64 nbits) { \
+        u512 acc = {0}; \
+        u64 nblocks = BitSetBlockCount(nbits); \
+        for (u64 i = 0; i < nblocks; ++i) { acc += __builtin_elementwise_popcount(((u512*)x)[i]); } \
+        return __builtin_reduce_add(acc); \
+    } \
+    target static u64 bitset_first_##sfx(u64* x, u64 nbits) { \
+        u512 acc = {0}; \
+        u64 nblocks = BitSetBlockCount(nbits); \
+        for (u64 i = 0; i < nblocks; ++i) { acc += __builtin_elementwise_clzg(((u512*)x)[i]); } \
+        return __builtin_reduce_add(acc); \
+    }
+
+BitSetDefine(avx512, __attribute__((target("avx512f,avx512vpopcntdq"))))
+BitSetDefine(avx2,   __attribute__((target("avx2,popcnt"))))
+BitSetDefine(base,   )
+
+#define SET_SIMD(sfx) \
+    do { \
+        g_bitset_simd.and_ = bitset_and_##sfx; \
+        g_bitset_simd.or_  = bitset_or_##sfx; \
+        g_bitset_simd.xor_  = bitset_xor_##sfx; \
+        g_bitset_simd.andnot_  = bitset_andnot_##sfx; \
+        g_bitset_simd.popcount  = bitset_popcount_##sfx; \
+        g_bitset_simd.first = bitset_first_##sfx; \
+    } while(0)
+
+
+struct BitSet ArenaPushBitSet(struct Arena* arena, u64 n_bits) {
+    // init simd
+    if (!g_bitset_simd.and_) {
+        __builtin_cpu_init();
+        if (__builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512vpopcntdq"))
+            SET_SIMD(avx512);
+        else if (__builtin_cpu_supports("avx2") && __builtin_cpu_supports("popcnt"))
+            SET_SIMD(avx2);
+        else 
+            SET_SIMD(base);
+    }
+    u64 n_blocks = BitSetBlockCount(n_bits); \
     return (struct BitSet) {
-        .n_blocks = n,
-        .blocks = ArenaPushArrayZeroed(arena, u64, n)
+        .n_bits = n_bits,
+        .blocks = (u64*)_ArenaPush(arena, sizeof(u512) * n_blocks, alignof(u512), true)
     };
 }
 
+struct BitSet BitSetCopy(struct Arena* arena, struct BitSet other) {
+    struct BitSet res = {
+        .n_bits = other.n_bits,
+        .blocks = (u64*)_ArenaPush(arena, sizeof(u512) * BitSetBlockCount(other.n_bits), alignof(u512), false)
+    };
+    MemCopy(res.blocks, other.blocks, sizeof(u512) * BitSetBlockCount(res.n_bits));
+    return res;
+}
+
+void BitSetFill(struct BitSet b) {
+    u64 total = BitSetBlockCount(b.n_bits) * 8;   // words
+    u64 full  = b.n_bits >> 6;
+    u64 tail  = b.n_bits & 63;
+    u64 w = 0;
+    for (; w < full; w++) b.blocks[w] = ~0ull;
+    if (tail) b.blocks[w++] = (1ull << tail) - 1;
+    for (; w < total; w++) b.blocks[w] = 0;       // keep padding zero
+}
+
+// Bit 0 on the left, space between 64-bit words.
+void BitSetPrint(struct BitSet b) {
+    printf("BitSet(%llu bits): ", (unsigned long long)b.n_bits);
+    for (u64 i = 0; i < b.n_bits; ++i) {
+        putchar(((b.blocks[i >> 6] >> (i & 63)) & 1) ? '1' : '0');
+        if ((i & 63) == 63 && i + 1 < b.n_bits) putchar(' ');
+    }
+    putchar('\n');
+}
+
+u64 BitSetGetIndices(struct Arena* arena, struct BitSet b, u64** out_indices) {
+    u64 mark_scratch = ArenaMark(ArenaScratch());
+    b = BitSetCopy(ArenaScratch(), b);
+
+    u64* indices = ArenaPush(arena, u64);
+    u64 n_indices = 0;
+    for (;;) {
+        u64 index = BitSetFirst(b);
+        if (index >= b.n_bits) break;
+        BitUnset(b, index);
+        u64* _ = ArenaPush(arena, u64);
+        n_indices++;
+    }
+
+    ArenaResetTo(ArenaScratch(), mark_scratch);
+    *out_indices = indices;
+    return n_indices;
+}
 
 #endif // CLIB_BASE_IMPLEMENTATION
-
 #endif // CLIB_BASE
