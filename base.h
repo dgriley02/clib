@@ -178,7 +178,8 @@ overload b32 Eq(String a, String b) {
     return true;
 }
 
-struct MapEntry { u64 hash, index; };
+struct MapEntry { u64 hash; u64 index; };
+struct MapIndex { b32 exists; u64 index; };
 #define Map(K, V) CAT(CAT(Map_, K), CAT(_, V))
 #define MapDef(K, V) \
     typedef struct Map(K, V) { \
@@ -218,22 +219,24 @@ struct MapEntry { u64 hash, index; };
         } \
     } while(0)
 
-#define MapGet(map, k_) ({ \
+#define MapGet(map, k_) ((map).kvps[MapGetIndex(map, k_)].value)
+
+#define MapGetIndex(map, k_) ({ \
         u64 r__ = ~0ll; \
         if ((map).table != 0) { \
-        u64 hash__ = Hash(k_); hash__ = Fix(hash__); \
-        u64 i__ = hash__ & ((map).capacity - 1); \
-        for (u64 j__ = 0; j__ < (map).capacity; ++j__) { \
-        struct MapEntry* e__ = (map).table + i__; \
-        if (e__->hash == HM_EMPTY) break; \
-        if(Eq((k_), (map).kvps[e__->index].key)) { \
-        r__ = (e__->index); \
-        break; \
+            u64 hash__ = Hash(k_); hash__ = Fix(hash__); \
+            u64 i__ = hash__ & ((map).capacity - 1); \
+            for (u64 j__ = 0; j__ < (map).capacity; ++j__) { \
+                struct MapEntry* e__ = (map).table + i__; \
+                if (e__->hash == HM_EMPTY) break; \
+                if(Eq((k_), (map).kvps[e__->index].key)) { \
+                    r__ = (e__->index); \
+                    break; \
+                } \
+                i__ = (i__ + 1) & ((map).capacity - 1); \
+            } \
         } \
-        i__ = (i__ + 1) & ((map).capacity - 1); \
-        } \
-        } \
-        r__ == ~0ll ? 0 : &(map).kvps[r__].value; })
+        (struct MapIndex){ .exists = r__ == ~0ll, .index = r__ };})
 
 #define MapGetOrPut(map, k_, v_) ({ \
         u64 r__ = ~0ll; \
